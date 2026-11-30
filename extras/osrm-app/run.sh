@@ -1,6 +1,7 @@
 #!/bin/sh
 # Prepares the map once (download, crop, extract, partition, customize) and then serves it.
 # Everything is kept in /data, the app's persistent folder; changing an option rebuilds the map.
+# The downloaded extract is kept too, so changing only bbox or profile does not download it again.
 set -e
 cd /data
 URL=$(jq -r '.region_url' /data/options.json)
@@ -11,14 +12,21 @@ KEY="$URL|$BBOX|$PROFILE"
 if [ ! -f ready ] || [ "$(cat ready)" != "$KEY" ]; then
   echo "[osrm] preparing map: $KEY"
   rm -f region.* ready
-  echo "[osrm] downloading $URL"
-  curl -fL --retry 3 -o source.osm.pbf "$URL"
+  if [ ! -f source.osm.pbf ] || [ "$(cat source.url 2>/dev/null)" != "$URL" ]; then
+    echo "[osrm] downloading $URL"
+    rm -f source.osm.pbf source.url
+    curl -fL --retry 3 -o source.part "$URL"
+    mv source.part source.osm.pbf
+    echo "$URL" > source.url
+  else
+    echo "[osrm] reusing the downloaded extract"
+  fi
   if [ -n "$BBOX" ] && [ "$BBOX" != "null" ]; then
     echo "[osrm] cropping to $BBOX"
-    osmium extract --bbox "$BBOX" --strategy smart -o region.osm.pbf --overwrite source.osm.pbf
-    rm -f source.osm.pbf
+    # "simple" keeps memory low: it does not load the whole extract to complete ways at the border
+    osmium extract --bbox "$BBOX" --strategy simple -o region.osm.pbf --overwrite source.osm.pbf
   else
-    mv source.osm.pbf region.osm.pbf
+    cp source.osm.pbf region.osm.pbf
   fi
   ls -l region.osm.pbf
   echo "[osrm] extract"
