@@ -257,7 +257,9 @@ class OmniumEnhancedMapCard extends LitElement {
     const params = osrmMatchParams(points, opts.radius ?? 25);
     const key = snapKey(params.coordinates + '|' + params.timestamps + '|' + params.radiuses);
     const cached = snapCacheGet(key);
-    if (cached !== undefined) return cached;
+    if (cached) return cached;
+    // failures are only remembered while the page is open: the OSRM map may cover them later
+    if (snapFailed.has(key)) return null;
     const [domain, service] = (opts.service ?? 'rest_command.osrm_match').split('.');
     try {
       const res = await this._hass!.callWS<{ response?: { status?: number; content?: unknown } }>({
@@ -271,7 +273,8 @@ class OmniumEnhancedMapCard extends LitElement {
       if (typeof content === 'string') content = JSON.parse(content);
       const road = osrmGeometry(content);
       // remember definitive answers (a match, or OSRM saying there is none), not transport errors
-      if ((content as { code?: string })?.code) snapCacheSet(key, road);
+      if (road) snapCacheSet(key, road);
+      else snapFailed.add(key);
       return road;
     } catch (e: any) {
       if (!this._snapWarned) console.warn('enhanced-map-card: snap_to_roads failed', e?.message ?? e);
@@ -1245,6 +1248,7 @@ type NumericTuning = 'maxAccuracy' | 'stopRadius' | 'stopMinutes';
 const SNAP_KEY = 'enhanced-map-card:snap-cache';
 const SNAP_MAX_ENTRIES = 200;
 let snapStore: Map<string, string | null> | undefined;
+const snapFailed = new Set<string>();
 let snapSaveTimer: number | undefined;
 function snapKey(text: string): string {
   let h1 = 5381, h2 = 52711;
@@ -1269,12 +1273,13 @@ function snapCacheGet(key: string): LatLng[] | null | undefined {
   const store = snapEntries();
   if (!store.has(key)) return undefined;
   const v = store.get(key)!;
-  return v === null ? null : v.split(';').map((p) => { const [lat, lng] = p.split(',').map(Number); return { lat, lng }; });
+  // older versions also stored failures (null): ignore them so those trips are matched again
+  return v === null ? undefined : v.split(';').map((p) => { const [lat, lng] = p.split(',').map(Number); return { lat, lng }; });
 }
-function snapCacheSet(key: string, road: LatLng[] | null) {
+function snapCacheSet(key: string, road: LatLng[]) {
   const store = snapEntries();
   store.delete(key);
-  store.set(key, road && road.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';'));
+  store.set(key, road.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';'));
   while (store.size > SNAP_MAX_ENTRIES) store.delete(store.keys().next().value!);
   window.clearTimeout(snapSaveTimer);
   snapSaveTimer = window.setTimeout(() => {

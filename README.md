@@ -131,6 +131,8 @@ Phones in normal mode report one position every few minutes, so a plain track cu
 1. **Run OSRM as a local app.** Copy [`extras/osrm-app`](extras/osrm-app) to the `/local_apps/osrm` folder of your Home Assistant OS host. Older versions use `/addons/osrm`. Then go to **Settings → Apps → App store → ⋮ → Check for updates**, install **OSRM map matching** and start it.
    - On the first start the app downloads an OpenStreetMap extract, crops it to `bbox` and prepares the map. For a metropolitan area this takes a few minutes. Afterwards the app uses about 150 MB of RAM.
    - Set `region_url` (a [Geofabrik](https://download.geofabrik.de/) `.osm.pbf`) and `bbox` (`min_lng,min_lat,max_lng,max_lat`) in the app's configuration to cover where your people go.
+   - **Memory:** preparing a map needs much more RAM than serving it. On a test machine with 8 GB, a ~430 MB regional extract could not be prepared whole: it ran out of memory above 4.9 GB. Cropping it to a ~2° × 1.7° area peaked at about 1.9 GB for about a minute, and the app then served it with about 260 MB. If preparation gets killed, use a smaller `bbox`.
+   - The downloaded extract is kept, so changing only `bbox` or `profile` does not download it again.
 2. **Add the action.** Copy [`extras/rest_command.yaml`](extras/rest_command.yaml) to `/config/rest_command.yaml`, add `rest_command: !include rest_command.yaml` to `configuration.yaml`, and restart Home Assistant.
    - Inside Home Assistant the app is reachable as `http://local-osrm:5000`, so its port is closed on your network by default. To query OSRM from another machine, set a host port in the app's **Network** settings.
 3. **Turn it on in the card** with `snap_to_roads: true`.

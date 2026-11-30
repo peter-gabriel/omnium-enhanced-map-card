@@ -1,5 +1,5 @@
 name: OSRM map matching
-version: "1.0.0"
+version: "1.2.0"
 slug: osrm
 description: Local OSRM server that snaps GPS tracks to roads (OpenStreetMap). Used by Omnium Enhanced Map Card (snap_to_roads).
 arch:
