@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildTrack, cleanPoints, distance, type RawPoint } from '../src/track';
 
-const HOME = { lat: -29.7600, lng: -51.1500 };
+const HOME = { lat: 43.7384, lng: 7.4246 }; // Monaco
 const MIN = 60_000;
 /** moves ~meters north */
 const north = (p: { lat: number; lng: number }, m: number) => ({ lat: p.lat + m / 111_320, lng: p.lng });
