@@ -29,6 +29,10 @@ const en = {
   noData: 'No data in this period',
   stop: 'Stop',
   stoppedSince: (time: string) => `Stopped since ${time}`,
+  gapBattery: 'Out of battery',
+  gapOffline: 'Stopped reporting',
+  since: (time: string) => `since ${time}`,
+  batteryAt: (level: number) => `battery ${level}%`,
 
   mapSection: 'Map',
   stopRadius: 'Stop radius',
@@ -88,6 +92,10 @@ const pt: Strings = {
   noData: 'Sem dados neste período',
   stop: 'Parada',
   stoppedSince: (time) => `Parado desde ${time}`,
+  gapBattery: 'Sem bateria',
+  gapOffline: 'Parou de reportar',
+  since: (time) => `desde ${time}`,
+  batteryAt: (level) => `bateria ${level}%`,
 
   mapSection: 'Mapa',
   stopRadius: 'Raio de parada',
@@ -145,6 +153,10 @@ const es: Strings = {
   noData: 'Sin datos en este período',
   stop: 'Parada',
   stoppedSince: (time) => `Detenido desde ${time}`,
+  gapBattery: 'Sin batería',
+  gapOffline: 'Dejó de reportar',
+  since: (time) => `desde ${time}`,
+  batteryAt: (level) => `batería ${level}%`,
 
   mapSection: 'Mapa',
   stopRadius: 'Radio de parada',

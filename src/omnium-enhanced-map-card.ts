@@ -1,7 +1,8 @@
 import { LitElement, html, css, nothing } from 'lit';
 import type { CardConfig, EntityConfig, Hass, ToolbarButton } from './types';
 import { buildTrack, distance, type RawPoint, type Stop, type Track } from './track';
-import { fetchHistory, pointFromAttributes } from './history';
+import { fetchHistory, fetchLevels, pointFromAttributes } from './history';
+import { findGaps, type BatterySample, type SignalGap } from './signal';
 import { loadGoogleMaps, mirrorGoogleStyles, onGoogleAuthFailure } from './google-loader';
 import { strings, type Strings } from './i18n';
 import { isApplePhone } from './device';
@@ -26,6 +27,8 @@ interface Person {
   name: string;
   color: string;
   gpsButton?: ToolbarButton;
+  /** battery sensor from the config (otherwise found from the tracker's device) */
+  battery?: string;
 }
 
 interface ZoneInfo {
@@ -76,6 +79,13 @@ class OmniumEnhancedMapCard extends LitElement {
   private _persons: Person[] = [];
   private _points: Record<string, RawPoint[]> = {};
   private _lastSeen: Record<string, string> = {};
+  /** battery readings per person, and the sensor they came from */
+  private _battery: Record<string, BatterySample[]> = {};
+  private _batteryIds: Record<string, string> = {};
+  private _lastBattery: Record<string, string> = {};
+  /** periods the phone stopped reporting, per person */
+  private _gaps: Record<string, SignalGap[]> = {};
+  private _gapMarkers: google.maps.marker.AdvancedMarkerElement[] = [];
   private _map?: google.maps.Map;
   private _lines: google.maps.Polyline[] = [];
   private _stopMarkers: google.maps.marker.AdvancedMarkerElement[] = [];
@@ -122,6 +132,7 @@ class OmniumEnhancedMapCard extends LitElement {
         name: ec.name ?? '',
         color: ec.color ?? PALETTE[i % PALETTE.length],
         gpsButton: ec.gps_button && gpsToggle(ec.gps_button),
+        battery: ec.battery,
       };
     });
     this._hours = config.hours_to_show ?? 24;
@@ -149,6 +160,17 @@ class OmniumEnhancedMapCard extends LitElement {
       const pt = pointFromAttributes(st.attributes, Date.parse(st.last_updated));
       if (pt) {
         (this._points[p.id] ??= []).push(pt);
+        changed = true;
+      }
+    }
+    for (const p of this._persons) {
+      const id = this._batteryIds[p.id];
+      const st = id ? hass.states[id] : undefined;
+      if (!st || st.last_updated === this._lastBattery[p.id]) continue;
+      this._lastBattery[p.id] = st.last_updated;
+      const level = Number(st.state);
+      if (Number.isFinite(level)) {
+        (this._battery[p.id] ??= []).push({ t: Date.parse(st.last_updated), level });
         changed = true;
       }
     }
@@ -222,8 +244,23 @@ class OmniumEnhancedMapCard extends LitElement {
     this._error = undefined;
     try {
       const w = this._window();
-      this._points = await fetchHistory(this._hass, this._persons.map((p) => p.id), new Date(w.start), new Date(w.end));
-      for (const p of this._persons) this._lastSeen[p.id] = this._hass.states[p.id]?.last_updated;
+      for (const p of this._persons) {
+        const id = this._batteryEntity(p);
+        if (id) this._batteryIds[p.id] = id;
+      }
+      const batteryIds = [...new Set(Object.values(this._batteryIds))];
+      const [points, levels] = await Promise.all([
+        fetchHistory(this._hass, this._persons.map((p) => p.id), new Date(w.start), new Date(w.end)),
+        // without battery history, gaps can still be found from movement
+        fetchLevels(this._hass, batteryIds, new Date(w.start), new Date(w.end)).catch(() => ({}) as Record<string, BatterySample[]>),
+      ]);
+      this._points = points;
+      for (const p of this._persons) {
+        this._lastSeen[p.id] = this._hass.states[p.id]?.last_updated;
+        const id = this._batteryIds[p.id];
+        this._battery[p.id] = id ? (levels[id] ?? []) : [];
+        if (id) this._lastBattery[p.id] = this._hass.states[id]?.last_updated;
+      }
       this._recompute();
       this._fit();
     } catch (e: any) {
@@ -231,6 +268,23 @@ class OmniumEnhancedMapCard extends LitElement {
     } finally {
       this._loading = false;
     }
+  }
+
+  /**
+   * The phone's battery level sensor: from the config, or a battery sensor (in %) on the same device as
+   * the tracker the person is currently using.
+   */
+  private _batteryEntity(p: Person): string | undefined {
+    if (p.battery) return p.battery;
+    const hass = this._hass!;
+    const source = hass.states[p.id]?.attributes.source ?? (p.id.startsWith('device_tracker.') ? p.id : undefined);
+    const device = source ? hass.entities?.[source]?.device_id : undefined;
+    if (!device) return undefined;
+    return Object.keys(hass.entities ?? {}).find((id) => {
+      if (!id.startsWith('sensor.') || hass.entities![id].device_id !== device) return false;
+      const a = hass.states[id]?.attributes;
+      return a?.device_class === 'battery' && a.unit_of_measurement === '%';
+    });
   }
 
   private _scheduleRecompute() {
@@ -395,12 +449,17 @@ class OmniumEnhancedMapCard extends LitElement {
     const opts = { ...this._tuning, now: Math.min(now, w.end) };
     const past = isPastRange(this._range, now);
     const tracks: Record<string, Track> = {};
+    const gaps: Record<string, SignalGap[]> = {};
+    const inWindow = <T extends { t: number }>(x: T) => x.t >= w.start && x.t <= w.end;
     for (const p of this._persons) {
-      const track = buildTrack((this._points[p.id] ?? []).filter((pt) => pt.t >= w.start && pt.t <= w.end), opts);
+      const raw = (this._points[p.id] ?? []).filter(inWindow);
+      gaps[p.id] = findGaps(raw, (this._battery[p.id] ?? []).filter(inWindow), { now: opts.now, live: !past });
+      const track = buildTrack(raw, opts);
       // in a window that already ended, the last stop is not "until now"
       if (past) track.stops.forEach((s) => (s.ongoing = false));
       tracks[p.id] = track;
     }
+    this._gaps = gaps;
     this._tracks = tracks;
     this._display = {};
     if (this._snapEnabled()) this._snapVisible();
@@ -418,8 +477,10 @@ class OmniumEnhancedMapCard extends LitElement {
     if (!map) return;
     this._lines.forEach((l) => l.setMap(null));
     this._stopMarkers.forEach((m) => (m.map = null));
+    this._gapMarkers.forEach((m) => (m.map = null));
     this._lines = [];
     this._stopMarkers = [];
+    this._gapMarkers = [];
 
     const single = this._selected !== ALL;
     for (const person of this._visiblePersons()) {
@@ -427,6 +488,7 @@ class OmniumEnhancedMapCard extends LitElement {
       if (!track) continue;
       this._drawPath(this._display[person.id] ?? track.path, person.color, single);
       if (single) track.stops.forEach((s, i) => !s.ongoing && this._drawStop(s, i, person.color));
+      if (single) this._gaps[person.id]?.forEach((g) => !g.ongoing && this._drawGap(g));
     }
     this._drawPersons();
   }
@@ -492,6 +554,36 @@ class OmniumEnhancedMapCard extends LitElement {
     this._stopMarkers.push(marker);
   }
 
+  /** where the phone went quiet: an icon and how long it stayed silent */
+  private _drawGap(gap: SignalGap) {
+    const el = document.createElement('div');
+    el.className = 'gap-marker';
+    const icon = document.createElement('ha-icon');
+    icon.setAttribute('icon', gapIcon(gap));
+    el.append(icon, formatDuration(gap.end - gap.start));
+    const marker = new google.maps.marker.AdvancedMarkerElement({
+      map: this._map!,
+      position: gap,
+      content: el,
+      title: this._gapText(gap),
+      zIndex: 11,
+    });
+    this._gapMarkers.push(marker);
+  }
+
+  private _gapText(gap: SignalGap): string {
+    const t = this._t;
+    return gap.reason === 'battery' ? t.gapBattery : t.gapOffline;
+  }
+
+  private _focusGap(gap: SignalGap) {
+    this._activeStop = undefined;
+    this._stopMarkers.forEach((m) => (m.content as HTMLElement).classList.remove('active'));
+    if (!this._map) return;
+    this._map.panTo(gap);
+    if ((this._map.getZoom() ?? 0) < 15) this._map.setZoom(16);
+  }
+
   private _drawPersons() {
     const map = this._map!;
     for (const person of this._persons) {
@@ -507,7 +599,7 @@ class OmniumEnhancedMapCard extends LitElement {
         this._personMarkers.set(person.id, marker);
       }
       const dim = this._selected !== ALL && this._selected !== person.id;
-      marker.content = this._personBadge(person, dim, stop);
+      marker.content = this._personBadge(person, dim, stop, this._gaps[person.id]?.find((g) => g.ongoing));
       marker.position = pos;
       marker.title = this._name(person);
       marker.map = map;
@@ -535,14 +627,22 @@ class OmniumEnhancedMapCard extends LitElement {
     return { pos: raw };
   }
 
-  private _personBadge(person: Person, dim: boolean, stop?: Stop): HTMLElement {
+  private _personBadge(person: Person, dim: boolean, stop?: Stop, gap?: SignalGap): HTMLElement {
     const wrap = document.createElement('div');
     wrap.className = 'person-wrap' + (dim ? ' dim' : '');
     wrap.style.setProperty('--c', person.color);
     const el = document.createElement('div');
     el.className = 'person-marker';
     wrap.appendChild(el);
-    if (stop) {
+    if (gap) {
+      const pill = document.createElement('div');
+      pill.className = 'person-stop silent';
+      const icon = document.createElement('ha-icon');
+      icon.setAttribute('icon', gapIcon(gap));
+      pill.append(icon, formatDuration(gap.end - gap.start));
+      pill.title = `${this._gapText(gap)} · ${this._t.since(this._formatTime(gap.start))}`;
+      wrap.appendChild(pill);
+    } else if (stop) {
       const pill = document.createElement('div');
       pill.className = 'person-stop';
       pill.textContent = formatDuration(stop.end - stop.start);
@@ -850,14 +950,23 @@ class OmniumEnhancedMapCard extends LitElement {
   private _renderTimeline() {
     const track = this._tracks[this._selected];
     const stops = track?.stops ?? [];
-    const indexed = stops.map((s, i) => ({ s, i })).reverse();
-    const moving = track && track.path.length > 0 && !stops.at(-1)?.ongoing && !isPastRange(this._range, Date.now());
+    const gaps = this._gaps[this._selected] ?? [];
+    type Item = { kind: 'stop'; s: Stop; i: number; at: number } | { kind: 'gap'; g: SignalGap; at: number };
+    const items: Item[] = [
+      ...stops.map((s, i) => ({ kind: 'stop' as const, s, i, at: s.start })),
+      ...gaps.map((g) => ({ kind: 'gap' as const, g, at: g.start })),
+    ].sort((a, b) => b.at - a.at);
+    const silent = gaps.some((g) => g.ongoing);
+    const moving =
+      track && track.path.length > 0 && !stops.at(-1)?.ongoing && !silent && !isPastRange(this._range, Date.now());
     const t = this._t;
     return html`
       <aside class="timeline">
         <ol>
           ${moving ? html`<li class="moving"><ha-icon icon="mdi:navigation-variant"></ha-icon><div><div class="place">${t.moving}</div></div></li>` : nothing}
-          ${indexed.map(({ s, i }) => {
+          ${items.map((item) => {
+            if (item.kind === 'gap') return this._renderGapItem(item.g);
+            const { s, i } = item;
             const zone = this._zoneAt(s);
             return html`<li class=${i === this._activeStop ? 'active' : ''} @click=${() => this._focusStop(i)}>
               <ha-icon icon=${zone?.icon ?? 'mdi:map-marker'}></ha-icon>
@@ -869,10 +978,24 @@ class OmniumEnhancedMapCard extends LitElement {
               </div>
             </li>`;
           })}
-          ${!this._loading && stops.length === 0 && !moving ? html`<li class="empty">${t.noData}</li>` : nothing}
+          ${!this._loading && items.length === 0 && !moving ? html`<li class="empty">${t.noData}</li>` : nothing}
         </ol>
       </aside>
     `;
+  }
+
+  private _renderGapItem(g: SignalGap) {
+    const t = this._t;
+    const battery = g.battery !== undefined ? ` · ${t.batteryAt(g.battery)}` : '';
+    return html`<li class="gap" @click=${() => this._focusGap(g)}>
+      <ha-icon icon=${gapIcon(g)}></ha-icon>
+      <div>
+        <div class="place">${this._gapText(g)}</div>
+        <div class="when">
+          ${this._formatTime(g.start)} – ${g.ongoing ? t.now : this._formatTime(g.end)} · ${formatDuration(g.end - g.start)}${battery}
+        </div>
+      </div>
+    </li>`;
   }
 
   static styles = css`
@@ -1225,12 +1348,40 @@ class OmniumEnhancedMapCard extends LitElement {
       transform: translateY(50%);
       cursor: pointer;
     }
+    .gap-marker {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 1px 6px 1px 3px;
+      border-radius: 10px;
+      background: #5f6368;
+      color: #fff;
+      font: 600 11px/1.4 sans-serif;
+      box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+      transform: translateY(50%);
+      --mdc-icon-size: 14px;
+    }
+    .person-stop.silent {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      background: #5f6368;
+      --mdc-icon-size: 13px;
+    }
+    .timeline li.gap ha-icon {
+      color: var(--warning-color, #f9ab00);
+    }
     .stop-marker.active {
       background: var(--c);
       color: #fff;
       transform: translateY(50%) scale(1.15);
     }
   `;
+}
+
+/** icon for a period without reports */
+function gapIcon(g: SignalGap): string {
+  return g.reason === 'battery' ? 'mdi:battery-alert-variant-outline' : 'mdi:signal-off';
 }
 
 interface Tuning {

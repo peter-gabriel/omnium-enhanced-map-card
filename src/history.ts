@@ -51,3 +51,30 @@ export async function fetchHistory(
   }
   return out;
 }
+
+/** numeric history of sensors (e.g. battery level) as {t, level} samples */
+export async function fetchLevels(
+  hass: Hass,
+  entityIds: string[],
+  start: Date,
+  end = new Date(),
+): Promise<Record<string, { t: number; level: number }[]>> {
+  if (!entityIds.length) return {};
+  const res = await hass.callWS<Record<string, CompressedState[]>>({
+    type: 'history/history_during_period',
+    start_time: start.toISOString(),
+    end_time: end.toISOString(),
+    entity_ids: entityIds,
+    include_start_time_state: true,
+    significant_changes_only: false,
+    minimal_response: true,
+    no_attributes: true,
+  });
+  const out: Record<string, { t: number; level: number }[]> = {};
+  for (const id of entityIds) {
+    out[id] = (res[id] ?? [])
+      .map((st) => ({ t: (st.lu ?? st.lc ?? 0) * 1000, level: Number(st.s) }))
+      .filter((s) => Number.isFinite(s.level) && s.t > 0);
+  }
+  return out;
+}

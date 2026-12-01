@@ -71,7 +71,7 @@ snap_to_roads: true           # optional, see "Snap to roads (OSRM)"
 | --- | --- | --- |
 | `api_key` | — | Google Maps JavaScript API key. |
 | `map_id` | `DEMO_MAP_ID` | Map ID from Google Cloud, for custom map styles. |
-| `entities` | — | List of entity ids, or objects with `entity`, `name`, `color` and `gps_button`. |
+| `entities` | — | List of entity ids, or objects with `entity`, `name`, `color`, `battery` and `gps_button`. `battery` is the phone's battery level sensor; it is found automatically from the tracker's device when omitted (see "When a phone stops reporting"). |
 | `hours_to_show` | `24` | Hours of history loaded at start. |
 | `max_accuracy` | `100` | Points with `gps_accuracy` above this (m) are only used when they fit the route between accurate points (see below). Above 4× this value they are always ignored. |
 | `stop_radius` | `75` | Movements within this radius (m) count as staying in place. |
@@ -88,6 +88,17 @@ The values that work best depend on your phones. A 50 m radius with a 75 m accur
 - **Inaccurate points:** while moving, phones often report fixes with 80–200 m accuracy, and such a fix may be the only sample of a street. A point less accurate than `max_accuracy` is kept when it fits between the accurate points before and after it. It is dropped when it "goes out and comes back", which is the typical network fix while someone stands still. It is also dropped when it is more than 4× `max_accuracy`.
 - **Spikes:** a jump that would need more than 70 m/s in both directions is removed.
 - **Stops:** points that stay within `stop_radius` for at least `stop_minutes` become one stop. A single point only counts as a stop when the phone then stayed silent for much longer than its usual reporting interval. Otherwise a slow trip with one sample every few minutes would turn every sample into a stop.
+
+### When a phone stops reporting
+
+A phone that stands still may go quiet for hours, so silence alone is not shown. The card marks a period without reports only when it has evidence that something went wrong:
+
+- **Out of battery:** the last battery reading before the silence was 5% or less. The card reads the battery level sensor that the Companion app creates on the same device as the person's tracker.
+- **Stopped reporting:** the phone was silent for at least 30 minutes and reappeared more than 500 m away. It moved without reporting, for example because the app was closed, location was turned off or there was no data connection.
+
+The silence must also be at least 15 minutes and 3× the phone's usual reporting interval. Battery readings count as signs of life, so a phone whose battery sensor kept updating was not off.
+
+With a person selected, each period shows on the map as a grey marker where the phone went quiet and as an entry in the timeline, with its length and the last battery level. While a phone is still off, the person's marker shows a battery icon and how long it has been silent.
 
 ### Track settings in the card
 
