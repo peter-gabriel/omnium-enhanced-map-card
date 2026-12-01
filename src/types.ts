@@ -15,7 +15,7 @@ export interface Hass {
   themes?: { darkMode?: boolean };
   config?: { latitude: number; longitude: number };
   /** frontend copies of the entity and device registries (HA 2023.3+) */
-  entities?: Record<string, { device_id?: string | null }>;
+  entities?: Record<string, { entity_id?: string; device_id?: string | null }>;
   devices?: Record<string, { manufacturer?: string | null; model?: string | null }>;
 }
 
@@ -23,6 +23,11 @@ export interface EntityConfig {
   entity: string;
   name?: string;
   color?: string;
+  /**
+   * battery level sensor of this person's phone, used to tell when it stopped reporting because it ran
+   * out of battery. Found automatically from the person's tracker device when omitted.
+   */
+  battery?: string;
   /** high-accuracy GPS button for this person's phone (shown while the person is selected) */
   gps_button?: {
     /** companion app notify service, e.g. notify.mobile_app_my_phone */
