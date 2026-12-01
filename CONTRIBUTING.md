@@ -33,9 +33,10 @@ UI strings live in [`src/i18n.ts`](src/i18n.ts). Please add every new string to 
 
 1. Create `release/X.Y.Z` from `develop`.
 2. Bump the version without creating a tag: `npm version X.Y.Z --no-git-tag-version`.
-3. Open a PR from `release/X.Y.Z` into `main` and merge it once **Validate** passes.
-4. Publish a GitHub release with the tag `vX.Y.Z` on `main`. The **Release** workflow then:
-   - checks that the tag matches `package.json`;
+3. Open a PR from `release/X.Y.Z` into `main`, with the release notes as its description, and merge it once **Validate** passes.
+4. The **Release** workflow runs on the merge. When `package.json` has a version that has no release yet, it:
    - runs the tests and builds the card;
-   - attaches `omnium-enhanced-map-card.js` to the release, which is the file HACS installs.
-5. Merge `main` back into `develop`, through a PR.
+   - creates the tag `vX.Y.Z` and the GitHub release, using the PR description as release notes and attaching `omnium-enhanced-map-card.js` (the file HACS installs);
+   - opens the PR that merges `main` back into `develop`.
+
+Hotfixes work the same way: bump the version in `hotfix/X.Y.Z` and merge it into `main`.
