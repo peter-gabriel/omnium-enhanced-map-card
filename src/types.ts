@@ -58,6 +58,11 @@ export interface CardConfig {
    * returns the OSRM response (see README). `true` uses `rest_command.osrm_match`.
    */
   snap_to_roads?: boolean | { service?: string; radius?: number };
+  /**
+   * Ask for a 6-digit PIN before showing anything, and again after `timeout_minutes` (default 15)
+   * without use. Only hides the interface: it does not protect the data from someone with the HA session.
+   */
+  pin_lock?: boolean | { timeout_minutes?: number };
 }
 
 export interface ToolbarButton {

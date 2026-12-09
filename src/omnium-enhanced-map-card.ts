@@ -3,6 +3,7 @@ import type { CardConfig, EntityConfig, Hass, ToolbarButton } from './types';
 import { buildTrack, distance, type RawPoint, type Stop, type Track } from './track';
 import { fetchHistory, fetchLevels, pointFromAttributes } from './history';
 import { findGaps, type BatterySample, type SignalGap } from './signal';
+import { asRecord, checkPin, createRecord, isPinFormat, isWeakPin, MAX_TRIES, PIN_LENGTH, withFailure, withSuccess, type PinRecord } from './pin';
 import { loadGoogleMaps, mirrorGoogleStyles, onGoogleAuthFailure } from './google-loader';
 import { strings, type Strings } from './i18n';
 import { isApplePhone } from './device';
@@ -54,6 +55,9 @@ class OmniumEnhancedMapCard extends LitElement {
     _timelineHidden: { state: true },
     _phoneBusy: { state: true },
     _phoneMsg: { state: true },
+    _lock: { state: true },
+    _pinMsg: { state: true },
+    _pinBusy: { state: true },
   };
 
   declare isPanel: boolean;
@@ -73,6 +77,10 @@ class OmniumEnhancedMapCard extends LitElement {
   declare _timelineHidden: boolean;
   declare _phoneBusy: boolean;
   declare _phoneMsg: string | undefined;
+  /** PIN lock: off, reading the stored PIN, creating one (two steps), asking for it, or open */
+  declare _lock: 'off' | 'checking' | 'create' | 'confirm' | 'locked' | 'open';
+  declare _pinMsg: string | undefined;
+  declare _pinBusy: boolean;
 
   private _config!: CardConfig;
   private _hass?: Hass;
@@ -93,6 +101,12 @@ class OmniumEnhancedMapCard extends LitElement {
   private _recomputeTimer?: number;
   private _cleanups: (() => void)[] = [];
   private _initStarted = false;
+  private _pinRecord?: PinRecord;
+  /** first entry while creating a PIN */
+  private _pinFirst?: string;
+  private _lastActivity = 0;
+  private _idleTimer?: number;
+  private _lockoutTimer?: number;
   private _prevButtonStates: Record<string, unknown> = {};
   /** paths actually drawn: the track path, or its road-snapped version */
   private _display: Record<string, RawPoint[]> = {};
@@ -138,6 +152,9 @@ class OmniumEnhancedMapCard extends LitElement {
     this._hours = config.hours_to_show ?? 24;
     this._tuning = { ...this._defaultTuning(), ...loadTuning() };
     this._selected = this._persons[0].id;
+    this._lock ??= config.pin_lock ? 'checking' : 'off';
+    // with a PIN, trip geometry is not left in the browser's storage
+    if (config.pin_lock) forgetSnapCache();
   }
 
   set hass(hass: Hass) {
@@ -151,7 +168,7 @@ class OmniumEnhancedMapCard extends LitElement {
       for (const id of watched) this._prevButtonStates[id] = hass.states[id];
       this.requestUpdate();
     }
-    if (!this._map) return;
+    if (!this._map || this._lock !== 'open' && this._lock !== 'off') return;
     let changed = false;
     for (const p of this._persons) {
       const st = hass.states[p.id];
@@ -198,12 +215,17 @@ class OmniumEnhancedMapCard extends LitElement {
 
   disconnectedCallback() {
     super.disconnectedCallback();
+    window.clearInterval(this._idleTimer);
+    window.clearInterval(this._lockoutTimer);
+    this._idleTimer = undefined;
     this._cleanups.forEach((fn) => fn());
     this._cleanups = [];
     window.clearTimeout(this._recomputeTimer);
   }
 
   protected updated() {
+    if (this._lock === 'checking' && this._hass && !this._pinBusy) this._startPinLock();
+    if (this._lock !== 'open' && this._lock !== 'off') return;
     if (!this._initStarted && this._hass && this._config) {
       this._initStarted = true;
       this._init().catch((e) => this._setError(String(e?.message ?? e)));
@@ -239,7 +261,7 @@ class OmniumEnhancedMapCard extends LitElement {
   }
 
   private async _loadHistory() {
-    if (!this._hass) return;
+    if (!this._hass || (this._lock !== 'open' && this._lock !== 'off')) return;
     this._loading = true;
     this._error = undefined;
     try {
@@ -475,12 +497,7 @@ class OmniumEnhancedMapCard extends LitElement {
   private _draw() {
     const map = this._map;
     if (!map) return;
-    this._lines.forEach((l) => l.setMap(null));
-    this._stopMarkers.forEach((m) => (m.map = null));
-    this._gapMarkers.forEach((m) => (m.map = null));
-    this._lines = [];
-    this._stopMarkers = [];
-    this._gapMarkers = [];
+    this._clearOverlays();
 
     const single = this._selected !== ALL;
     for (const person of this._visiblePersons()) {
@@ -491,6 +508,16 @@ class OmniumEnhancedMapCard extends LitElement {
       if (single) this._gaps[person.id]?.forEach((g) => !g.ongoing && this._drawGap(g));
     }
     this._drawPersons();
+  }
+
+  /** removes the lines and stop/gap markers (not the people) */
+  private _clearOverlays() {
+    this._lines.forEach((l) => l.setMap(null));
+    this._stopMarkers.forEach((m) => (m.map = null));
+    this._gapMarkers.forEach((m) => (m.map = null));
+    this._lines = [];
+    this._stopMarkers = [];
+    this._gapMarkers = [];
   }
 
   private _drawPath(path: RawPoint[], color: string, emphasized: boolean) {
@@ -841,6 +868,184 @@ class OmniumEnhancedMapCard extends LitElement {
     );
   }
 
+  // ---------- PIN lock ----------
+
+  private _pinTimeout(): number {
+    const c = this._config.pin_lock;
+    return (typeof c === 'object' && c.timeout_minutes ? c.timeout_minutes : 15) * 60_000;
+  }
+
+  private async _readPin(): Promise<PinRecord | undefined> {
+    const res = await this._hass!.callWS<{ value: unknown }>({ type: 'frontend/get_user_data', key: PIN_USER_DATA_KEY });
+    return asRecord(res?.value);
+  }
+
+  private async _writePin(rec: PinRecord) {
+    this._pinRecord = rec;
+    await this._hass!.callWS({ type: 'frontend/set_user_data', key: PIN_USER_DATA_KEY, value: rec });
+  }
+
+  private async _startPinLock() {
+    this._pinBusy = true;
+    try {
+      this._pinRecord = await this._readPin();
+      // opened recently in this tab (e.g. switching dashboards): no need to ask again
+      const last = Number(sessionStorage.getItem(UNLOCK_KEY));
+      if (this._pinRecord && last && Date.now() - last < this._pinTimeout()) this._open();
+      else this._lock = this._pinRecord ? 'locked' : 'create';
+    } catch (e: any) {
+      this._lock = 'locked';
+      this._pinMsg = this._t.pinError(String(e?.message ?? e));
+    } finally {
+      this._pinBusy = false;
+    }
+  }
+
+  private _open() {
+    this._lock = 'open';
+    this._pinMsg = undefined;
+    this._pinFirst = undefined;
+    this._touch();
+    window.clearInterval(this._idleTimer);
+    this._idleTimer = window.setInterval(() => this._checkIdle(), 15_000);
+    // the map was already set up before an earlier lock: just load the data again
+    if (this._map) this._loadHistory();
+  }
+
+  /** any use of the card counts as activity */
+  private _touch = () => {
+    if (this._lock !== 'open') return;
+    this._lastActivity = Date.now();
+    try {
+      sessionStorage.setItem(UNLOCK_KEY, String(this._lastActivity));
+    } catch {
+      /* no storage */
+    }
+  };
+
+  private _checkIdle() {
+    if (this._lock === 'open' && Date.now() - this._lastActivity >= this._pinTimeout()) this._lockNow();
+  }
+
+  /** locks and drops everything shown, so nothing is left on the map or in the timeline */
+  private _lockNow() {
+    if (!this._config.pin_lock) return;
+    window.clearInterval(this._idleTimer);
+    try {
+      sessionStorage.removeItem(UNLOCK_KEY);
+    } catch {
+      /* no storage */
+    }
+    this._lock = this._pinRecord ? 'locked' : 'create';
+    this._pinMsg = undefined;
+    this._showTuning = false;
+    this._showRange = false;
+    this._activeStop = undefined;
+    this._points = {};
+    this._battery = {};
+    this._gaps = {};
+    this._display = {};
+    this._tracks = {};
+    this._snapRun++;
+    // locking must not fail halfway because of the map
+    try {
+      this._clearOverlays();
+      this._personMarkers.forEach((m) => (m.map = null));
+    } catch {
+      /* the lock screen covers the map anyway */
+    }
+  }
+
+  private _remaining(): number {
+    return Math.max(0, (this._pinRecord?.until ?? 0) - Date.now());
+  }
+
+  /** while locked out, refresh the countdown every second */
+  private _watchLockout() {
+    window.clearInterval(this._lockoutTimer);
+    this._lockoutTimer = window.setInterval(() => {
+      if (this._remaining() > 0) return this.requestUpdate();
+      window.clearInterval(this._lockoutTimer);
+      this._pinMsg = undefined;
+    }, 1000);
+  }
+
+  private async _submitPin(e: Event) {
+    e.preventDefault();
+    const input = this.renderRoot.querySelector<HTMLInputElement>('.lock input');
+    const pin = input?.value ?? '';
+    if (!input || this._pinBusy || !isPinFormat(pin)) return;
+    input.value = '';
+    const t = this._t;
+    this._pinBusy = true;
+    try {
+      if (this._lock === 'create') {
+        if (isWeakPin(pin)) this._pinMsg = t.pinWeak;
+        else {
+          this._pinFirst = pin;
+          this._lock = 'confirm';
+          this._pinMsg = undefined;
+        }
+      } else if (this._lock === 'confirm') {
+        if (pin !== this._pinFirst) {
+          this._lock = 'create';
+          this._pinFirst = undefined;
+          this._pinMsg = t.pinMismatch;
+        } else {
+          await this._writePin(await createRecord(pin));
+          this._open();
+        }
+      } else if (this._lock === 'locked') {
+        // read again: another device may have counted failures meanwhile
+        const rec = (await this._readPin()) ?? this._pinRecord;
+        if (!rec) {
+          this._lock = 'create';
+          return;
+        }
+        this._pinRecord = rec;
+        if (this._remaining() > 0) return;
+        if (await checkPin(rec, pin)) {
+          if (rec.fails) await this._writePin(withSuccess(rec));
+          this._open();
+        } else {
+          const failed = withFailure(rec, Date.now());
+          await this._writePin(failed);
+          const left = MAX_TRIES - (failed.fails ?? 0);
+          this._pinMsg = left > 0 ? t.pinWrong(left) : undefined;
+          if (this._remaining() > 0) this._watchLockout();
+        }
+      }
+    } catch (err: any) {
+      this._pinMsg = t.pinError(String(err?.message ?? err));
+    } finally {
+      this._pinBusy = false;
+      this.updateComplete.then(() => this.renderRoot.querySelector<HTMLInputElement>('.lock input')?.focus());
+    }
+  }
+
+  private _renderLock() {
+    const t = this._t;
+    const wait = this._lock === 'locked' ? this._remaining() : 0;
+    const title =
+      this._lock === 'create' ? t.pinCreate : this._lock === 'confirm' ? t.pinConfirm : this._lock === 'checking' ? t.loading : t.pinEnter;
+    const msg = wait > 0 ? t.pinLockedOut(Math.ceil(wait / 1000)) : this._pinMsg;
+    return html`<form class="lock" @submit=${(e: Event) => this._submitPin(e)}>
+      <ha-icon icon=${this._lock === 'create' || this._lock === 'confirm' ? 'mdi:lock-plus' : 'mdi:lock'}></ha-icon>
+      <div class="lock-title">${title}</div>
+      ${this._lock === 'checking'
+        ? nothing
+        : html`<input type="password" inputmode="numeric" pattern="[0-9]*" autocomplete="off" maxlength=${PIN_LENGTH}
+              aria-label=${title} ?disabled=${wait > 0 || this._pinBusy} autofocus
+              @input=${(e: Event) => {
+                const el = e.target as HTMLInputElement;
+                el.value = el.value.replace(/\D/g, '').slice(0, PIN_LENGTH);
+                if (el.value.length === PIN_LENGTH) this._submitPin(e);
+              }} />
+            <button type="submit" ?disabled=${wait > 0 || this._pinBusy}>${this._lock === 'locked' ? t.pinUnlock : t.pinNext}</button>`}
+      ${msg ? html`<div class="lock-msg">${msg}</div>` : nothing}
+    </form>`;
+  }
+
   // ---------- helpers ----------
 
   /** UI strings in the user's HA language (falls back to the browser language) */
@@ -891,9 +1096,11 @@ class OmniumEnhancedMapCard extends LitElement {
     const maxHeight = height.endsWith('%') ? 'calc(100dvh - var(--header-height, 56px))' : 'none';
     const single = this._selected !== ALL;
     const t = this._t;
+    const locked = this._lock !== 'open' && this._lock !== 'off';
     return html`
-      <ha-card style="--emc-height:${height};--emc-max-height:${maxHeight}">
-        <div class="toolbar">
+      <ha-card style="--emc-height:${height};--emc-max-height:${maxHeight}"
+        @pointerdown=${this._touch} @keydown=${this._touch} @wheel=${this._touch}>
+        <div class="toolbar" ?inert=${locked}>
           <div class="chips" role="group" aria-label=${t.people}>
             ${this._persons.map(
               (p) => html`<button class="chip" style="--c:${p.color}" aria-pressed=${this._selected === p.id} @click=${() => this._select(p.id)}>
@@ -922,13 +1129,18 @@ class OmniumEnhancedMapCard extends LitElement {
             aria-pressed=${!!this._range || !!this._showRange} @click=${() => this._openRange()}>
             <ha-icon icon="mdi:calendar-clock"></ha-icon>
           </button>
+          ${this._config.pin_lock
+            ? html`<button class="icon-btn" title=${t.pinLockNow} aria-label=${t.pinLockNow} @click=${() => this._lockNow()}>
+                <ha-icon icon="mdi:lock-outline"></ha-icon>
+              </button>`
+            : nothing}
           <div class="periods" role="group" aria-label=${t.period}>
             ${PERIODS.map(
               (p) => html`<button aria-pressed=${!this._range && this._hours === p.hours} @click=${() => this._setHours(p.hours)}>${p.label}</button>`,
             )}
           </div>
         </div>
-        <div class="body">
+        <div class="body" ?inert=${locked}>
           <div class="map-wrap">
             <div id="map"></div>
             ${this._showTuning ? this._renderTuning() : nothing}
@@ -941,8 +1153,9 @@ class OmniumEnhancedMapCard extends LitElement {
             ${this._loading ? html`<div class="banner">${t.loading}</div>` : nothing}
             ${this._error ? html`<div class="banner error">${this._error}</div>` : nothing}
           </div>
-          ${single && !this._timelineHidden ? this._renderTimeline() : nothing}
+          ${single && !this._timelineHidden && !locked ? this._renderTimeline() : nothing}
         </div>
+        ${locked ? this._renderLock() : nothing}
       </ha-card>
     `;
   }
@@ -1004,6 +1217,7 @@ class OmniumEnhancedMapCard extends LitElement {
       height: 100%;
     }
     ha-card {
+      position: relative;
       height: var(--emc-height);
       max-height: var(--emc-max-height, none);
       display: flex;
@@ -1234,6 +1448,56 @@ class OmniumEnhancedMapCard extends LitElement {
       padding: 4px 10px;
       font-size: 12px;
     }
+    .lock {
+      position: absolute;
+      inset: 0;
+      z-index: 5;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      padding: 16px;
+      background: var(--card-background-color, var(--ha-card-background, #fff));
+      color: var(--primary-text-color);
+      border-radius: inherit;
+    }
+    .lock ha-icon {
+      --mdc-icon-size: 40px;
+      color: var(--primary-color);
+    }
+    .lock-title {
+      font-size: 16px;
+      text-align: center;
+    }
+    .lock input {
+      width: 10ch;
+      padding: 8px 12px;
+      font-size: 24px;
+      letter-spacing: 0.4em;
+      text-align: center;
+      border: 1px solid var(--divider-color);
+      border-radius: 8px;
+      background: var(--secondary-background-color);
+      color: var(--primary-text-color);
+    }
+    .lock button {
+      border: none;
+      border-radius: 16px;
+      padding: 6px 18px;
+      background: var(--primary-color);
+      color: var(--text-primary-color, #fff);
+      cursor: pointer;
+    }
+    .lock button:disabled {
+      opacity: 0.5;
+      cursor: default;
+    }
+    .lock-msg {
+      font-size: 13px;
+      color: var(--error-color, #db4437);
+      text-align: center;
+    }
     .banner {
       position: absolute;
       top: 10px;
@@ -1397,6 +1661,21 @@ type NumericTuning = 'maxAccuracy' | 'stopRadius' | 'stopMinutes';
  * Stored compactly ("lat,lng;lat,lng" with 5 decimals) and capped to the most recent entries.
  */
 const SNAP_KEY = 'enhanced-map-card:snap-cache';
+/** HA user data key holding the PIN record (per HA user, shared by all their devices) */
+const PIN_USER_DATA_KEY = 'enhanced_map_card_pin';
+/** last activity while unlocked, per browser tab */
+const UNLOCK_KEY = 'enhanced-map-card:unlocked';
+/** false: road geometry stays in memory only */
+let snapPersist = true;
+function forgetSnapCache() {
+  snapPersist = false;
+  snapStore ??= new Map();
+  try {
+    localStorage.removeItem(SNAP_KEY);
+  } catch {
+    /* no storage */
+  }
+}
 const SNAP_MAX_ENTRIES = 200;
 let snapStore: Map<string, string | null> | undefined;
 const snapFailed = new Set<string>();
@@ -1432,6 +1711,7 @@ function snapCacheSet(key: string, road: LatLng[]) {
   store.delete(key);
   store.set(key, road.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`).join(';'));
   while (store.size > SNAP_MAX_ENTRIES) store.delete(store.keys().next().value!);
+  if (!snapPersist) return;
   window.clearTimeout(snapSaveTimer);
   snapSaveTimer = window.setTimeout(() => {
     try {
