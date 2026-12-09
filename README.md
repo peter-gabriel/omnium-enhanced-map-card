@@ -80,6 +80,7 @@ snap_to_roads: true           # optional, see "Snap to roads (OSRM)"
 | `gesture_handling` | `greedy` | Google Maps gesture handling. |
 | `buttons` | — | Extra icon-only buttons that call any action (see below). |
 | `snap_to_roads` | off | `true` draws trips along the streets with OSRM through `rest_command.osrm_match`. Or `{ service: rest_command.my_osrm, radius: 25 }` to choose the action and the matching radius in metres (see below). |
+| `pin_lock` | off | `true` asks for a 6-digit PIN before showing the map, and again after 15 minutes without use. Or `{ timeout_minutes: 5 }` to choose the time (see "PIN lock"). |
 
 The values that work best depend on your phones. A 50 m radius with a 75 m accuracy filter usually keeps a whole stay at home as one stop. Smaller values break it into many short stops.
 
@@ -149,6 +150,27 @@ Phones in normal mode report one position every few minutes, so a plain track cu
 3. **Turn it on in the card** with `snap_to_roads: true`.
 
 The matching radius (25 m by default) is how far a point may be from the road it is matched to. The accuracy that phones report is often much worse than the real error, so a small fixed radius matches the actual street better than the reported accuracy.
+
+## PIN lock
+
+With `pin_lock: true`, the card shows a lock screen instead of the map:
+
+- **First use:** you create a 6-digit PIN and type it twice. Repeated digits and runs such as `123456` are refused.
+- **Afterwards:** the card asks for the PIN before loading any history. After 15 minutes without use (or `timeout_minutes`), it locks again and clears the map and the timeline. The lock button in the toolbar locks it right away.
+- **Storage:** the PIN is stored only as a salted PBKDF2-SHA-256 hash (210,000 iterations), in your Home Assistant user data. It is the same on all your devices and is not erased when a browser's data is cleared.
+- **Wrong PINs:** after 5 wrong PINs, no PIN is accepted for 30 seconds. Each further mistake doubles the wait, up to 15 minutes. The count is shared by all your devices.
+- **Route cache:** with the lock on, the street geometry from OSRM is kept in memory only, not in the browser's storage.
+
+> [!IMPORTANT]
+> The PIN only hides this card. It stops someone who picks up your unlocked phone or tablet from glancing at the map. It does **not** protect the data: Home Assistant still sends the locations to anyone logged in as you, and the History and Map panels show them. For real protection, lock the Companion app or the device itself, and give other people their own non-admin accounts.
+
+**Forgot the PIN?** Open the browser console on any Home Assistant page while logged in as yourself and run:
+
+```js
+document.querySelector('home-assistant').hass.callWS({ type: 'frontend/set_user_data', key: 'enhanced_map_card_pin', value: null })
+```
+
+The card then asks you to create a new PIN.
 
 ## High-accuracy mode
 
