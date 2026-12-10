@@ -7,7 +7,7 @@ import { asRecord, checkPin, createRecord, isPinFormat, isWeakPin, MAX_TRIES, PI
 import { loadGoogleMaps, mirrorGoogleStyles, onGoogleAuthFailure } from './google-loader';
 import { strings, type Strings } from './i18n';
 import { isApplePhone } from './device';
-import { dayRange, fromInputValue, isPastRange, isValidRange, MAX_RANGE_DAYS, toInputValue, type TimeRange } from './range';
+import { currentRange, dayRange, fromInputValue, isPastRange, isValidRange, MAX_RANGE_DAYS, toInputValue, type TimeRange } from './range';
 import { osrmGeometry, osrmMatchParams, snapPath, type LatLng, type Matcher } from './snap';
 
 declare const __VERSION__: string;
@@ -794,7 +794,11 @@ class OmniumEnhancedMapCard extends LitElement {
   /** the time span on screen: the custom window, or the last `_hours` hours */
   private _window(): TimeRange {
     const now = Date.now();
-    return this._range ?? { start: now - this._hours * 3600_000, end: now };
+    return this._range ? currentRange(this._range, now) : { start: now - this._hours * 3600_000, end: now };
+  }
+
+  private _rangeText(r: TimeRange): string {
+    return `${this._formatTime(r.start)} – ${r.live ? this._t.now : this._formatTime(r.end)}`;
   }
 
   private _openRange() {
@@ -1125,7 +1129,7 @@ class OmniumEnhancedMapCard extends LitElement {
             <ha-icon icon="mdi:tune-variant"></ha-icon>
           </button>
           <button class="icon-btn ${this._range ? 'active-range' : ''}"
-            title=${this._range ? t.rangeActive(`${this._formatTime(this._range.start)} – ${this._formatTime(this._range.end)}`) : t.rangeTitle}
+            title=${this._range ? t.rangeActive(this._rangeText(this._range)) : t.rangeTitle}
             aria-pressed=${!!this._range || !!this._showRange} @click=${() => this._openRange()}>
             <ha-icon icon="mdi:calendar-clock"></ha-icon>
           </button>
@@ -1147,7 +1151,7 @@ class OmniumEnhancedMapCard extends LitElement {
             ${this._showRange ? this._renderRange() : nothing}
             ${this._range && !this._showRange
               ? html`<div class="range-badge" @click=${() => this._openRange()}>
-                  <ha-icon icon="mdi:calendar-clock"></ha-icon>${this._formatTime(this._range.start)} – ${this._formatTime(this._range.end)}
+                  <ha-icon icon="mdi:calendar-clock"></ha-icon>${this._rangeText(this._range)}
                 </div>`
               : nothing}
             ${this._loading ? html`<div class="banner">${t.loading}</div>` : nothing}
