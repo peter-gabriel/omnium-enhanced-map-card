@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTrack, cleanPoints, distance, type RawPoint } from '../src/track';
+import { buildTrack, cleanPoints, currentPosition, distance, type RawPoint } from '../src/track';
 
 const HOME = { lat: 43.7384, lng: 7.4246 }; // Monaco
 const MIN = 60_000;
@@ -120,5 +120,29 @@ describe('route precision', () => {
     const done = track.stops.filter((s) => !s.ongoing);
     expect(done).toHaveLength(1);
     expect(distance(done[0], north(HOME, 1600))).toBeLessThan(5);
+  });
+});
+
+describe('currentPosition', () => {
+  // stayed at home, then left; the newer fixes (20–40 m) were all dropped by a strict 10 m filter
+  const atHome: RawPoint[] = Array.from({ length: 10 }, (_, i) => ({ ...north(HOME, i % 3), t: i * 4 * MIN, acc: 8 }));
+  const track = buildTrack(atHome, { maxAccuracy: 10, stopRadius: 50, stopMinutes: 5, now: 120 * MIN });
+  const opts = { maxAccuracy: 10, stopRadius: 50 };
+
+  it('keeps the stop while the raw position agrees with it', () => {
+    const raw = { ...north(HOME, 30), t: 120 * MIN, acc: 25 };
+    expect(currentPosition(track, raw, opts).stop).toBeDefined();
+  });
+
+  it('keeps the stop for a poor network fix nearby', () => {
+    const raw = { ...north(HOME, 900), t: 120 * MIN, acc: 1500 };
+    expect(currentPosition(track, raw, opts).stop).toBeDefined();
+  });
+
+  it('follows the raw position when it is clearly somewhere else', () => {
+    const raw = { ...north(HOME, 3000), t: 120 * MIN, acc: 21 };
+    const now = currentPosition(track, raw, opts);
+    expect(now.stop).toBeUndefined();
+    expect(distance(now.pos!, raw)).toBeLessThan(1);
   });
 });
