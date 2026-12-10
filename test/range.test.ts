@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { dayRange, fromInputValue, isPastRange, isValidRange, MAX_RANGE_DAYS, toInputValue } from '../src/range';
+import { currentRange, dayRange, fromInputValue, isPastRange, isValidRange, MAX_RANGE_DAYS, toInputValue } from '../src/range';
 
 const NOW = new Date(2026, 10, 28, 14, 30).getTime(); // 28 Nov 2026 14:30, local time
 const H = 3_600_000;
@@ -28,14 +28,20 @@ describe('isValidRange', () => {
 });
 
 describe('dayRange', () => {
-  it('today runs from midnight until now', () => {
-    expect(dayRange(0, NOW)).toEqual({ start: new Date(2026, 10, 28).getTime(), end: NOW });
+  it('today runs from midnight until now and keeps following now', () => {
+    const today = dayRange(0, NOW);
+    expect(today).toEqual({ start: new Date(2026, 10, 28).getTime(), end: NOW, live: true });
+    // an hour later the window still reaches the present: new points keep showing
+    expect(currentRange(today, NOW + H).end).toBe(NOW + H);
+    expect(isPastRange(today, NOW + H)).toBe(false);
   });
 
   it('yesterday is the whole previous local day', () => {
     const r = dayRange(1, NOW);
     expect(r.start).toBe(new Date(2026, 10, 27).getTime());
     expect(r.end).toBe(new Date(2026, 10, 28).getTime() - 1);
+    expect(r.live).toBeUndefined();
+    expect(currentRange(r, NOW + H)).toBe(r);
   });
 });
 

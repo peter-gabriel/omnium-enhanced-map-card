@@ -4,6 +4,8 @@
 export interface TimeRange {
   start: number;
   end: number;
+  /** keeps following the current time (e.g. "Today"): `end` is only where it stood when chosen */
+  live?: boolean;
 }
 
 /** longest window allowed (history requests grow with it) */
@@ -35,14 +37,19 @@ export function isValidRange(r: TimeRange, now: number): boolean {
   );
 }
 
-/** A whole local day: 0 = today (until now), 1 = yesterday, … */
+/** A whole local day: 0 = today (until now, and it keeps following now), 1 = yesterday, … */
 export function dayRange(daysAgo: number, now: number): TimeRange {
   const d = new Date(now);
   const start = new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysAgo).getTime();
   const end = daysAgo === 0 ? now : new Date(d.getFullYear(), d.getMonth(), d.getDate() - daysAgo + 1).getTime() - 1;
-  return { start, end };
+  return daysAgo === 0 ? { start, end, live: true } : { start, end };
+}
+
+/** the window as it stands at `now`: a live one ends now */
+export function currentRange(r: TimeRange, now: number): TimeRange {
+  return r.live ? { ...r, end: Math.max(r.end, now) } : r;
 }
 
 export function isPastRange(r: TimeRange | undefined, now: number): boolean {
-  return !!r && r.end < now - PAST_MARGIN;
+  return !!r && !r.live && r.end < now - PAST_MARGIN;
 }
