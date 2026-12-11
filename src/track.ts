@@ -209,3 +209,27 @@ export function buildTrack(raw: RawPoint[], opts: TrackOptions): Track {
   }
   return { path, stops };
 }
+
+/**
+ * Where to show the person now. HA's raw position may be a poor network fix that lands far from the
+ * computed stop, so the ongoing stop, then the last good point, are preferred — but only while the raw
+ * position agrees with them. A raw position well outside its own accuracy radius from them means the
+ * person moved and the filters dropped the newer points (e.g. a strict accuracy filter on a phone that
+ * reports 15–40 m fixes): then the raw position wins and the stop is no longer ongoing.
+ */
+export function currentPosition(
+  track: Track,
+  raw: RawPoint | null,
+  opts: { maxAccuracy: number; stopRadius: number },
+): { pos: LatLng | null; stop?: Stop } {
+  const rawAcc = raw?.acc ?? 0;
+  // a fix this poor cannot contradict anything
+  const trustworthy = raw && rawAcc <= Math.max(HARD_ACCURACY_FACTOR * opts.maxAccuracy, 200);
+  const agrees = (p: LatLng) => !trustworthy || distance(raw!, p) <= rawAcc + opts.stopRadius;
+  const stop = track.stops.at(-1);
+  if (stop?.ongoing && agrees(stop)) return { pos: { lat: stop.lat, lng: stop.lng }, stop };
+  const last = track.path.at(-1);
+  const imprecise = raw?.acc !== undefined && raw.acc > opts.maxAccuracy;
+  if (last && (!raw || (imprecise && agrees(last)))) return { pos: { lat: last.lat, lng: last.lng } };
+  return { pos: raw ? { lat: raw.lat, lng: raw.lng } : null };
+}
