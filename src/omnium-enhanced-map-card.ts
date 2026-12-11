@@ -1,6 +1,6 @@
 import { LitElement, html, css, nothing } from 'lit';
 import type { CardConfig, EntityConfig, Hass, ToolbarButton } from './types';
-import { buildTrack, distance, type RawPoint, type Stop, type Track } from './track';
+import { buildTrack, currentPosition, distance, type RawPoint, type Stop, type Track } from './track';
 import { fetchHistory, fetchLevels, pointFromAttributes } from './history';
 import { findGaps, type BatterySample, type SignalGap } from './signal';
 import { asRecord, checkPin, createRecord, isPinFormat, isWeakPin, MAX_TRIES, PIN_LENGTH, withFailure, withSuccess, type PinRecord } from './pin';
@@ -398,7 +398,7 @@ class OmniumEnhancedMapCard extends LitElement {
     return html`<div class="tuning">
       <div class="t-title">${s.mapSection}</div>
       ${row(s.stopRadius, s.stopRadiusHint, 'stopRadius', 10, 200, 5, 'm')}
-      ${row(s.accuracyFilter, s.accuracyFilterHint, 'maxAccuracy', 10, 300, 10, 'm')}
+      ${row(s.accuracyFilter, s.accuracyFilterHint, 'maxAccuracy', 20, 300, 10, 'm')}
       ${row(s.minStop, s.minStopHint, 'stopMinutes', 1, 30, 1, 'min')}
       ${this._config.snap_to_roads
         ? html`<label class="t-check">
@@ -479,6 +479,13 @@ class OmniumEnhancedMapCard extends LitElement {
       const track = buildTrack(raw, opts);
       // in a window that already ended, the last stop is not "until now"
       if (past) track.stops.forEach((s) => (s.ongoing = false));
+      else {
+        // the person is somewhere else now: the last stop is over even if the newer points were filtered out
+        const last = track.stops.at(-1);
+        const st = this._hass?.states[p.id];
+        const raw = st ? pointFromAttributes(st.attributes, Date.parse(st.last_updated)) : null;
+        if (last?.ongoing && !currentPosition(track, raw, this._tuning).stop) last.ongoing = false;
+      }
       tracks[p.id] = track;
     }
     this._gaps = gaps;
@@ -646,12 +653,8 @@ class OmniumEnhancedMapCard extends LitElement {
       const end = track?.path.at(-1);
       return { pos: end ? { lat: end.lat, lng: end.lng } : null };
     }
-    const stop = track?.stops.at(-1);
-    if (stop?.ongoing) return { pos: { lat: stop.lat, lng: stop.lng }, stop };
-    const imprecise = raw?.acc !== undefined && raw.acc > this._tuning.maxAccuracy;
-    const last = track?.path.at(-1);
-    if (imprecise && last) return { pos: last };
-    return { pos: raw };
+    if (!track) return { pos: raw };
+    return currentPosition(track, raw, this._tuning);
   }
 
   private _personBadge(person: Person, dim: boolean, stop?: Stop, gap?: SignalGap): HTMLElement {
